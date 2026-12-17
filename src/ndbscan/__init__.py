@@ -12,10 +12,8 @@ import numpy as np
 from ._backend import dbscan_f32, dbscan_f64
 
 try:
-    from importlib.metadata import version as _version
-
-    __version__ = _version("ndbscan")
-except Exception:  # running from a source tree that was never installed
+    from ._version import version as __version__
+except ImportError:  # a source tree that was never built
     __version__ = "0+unknown"
 
 __all__ = ["DBSCAN", "__version__"]

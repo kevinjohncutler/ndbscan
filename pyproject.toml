@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=64", "pybind11>=2.11"]
+requires = ["setuptools>=64", "setuptools_scm>=8", "pybind11>=2.11"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ndbscan"
-version = "0.1.0.dev0"
+dynamic = ["version"]
 description = "Exact parallel DBSCAN for points in any number of dimensions"
 readme = "README.md"
 license = "MIT"
@@ -28,7 +28,14 @@ classifiers = [
 Source = "https://github.com/kevinjohncutler/ndbscan"
 
 [project.optional-dependencies]
-test = ["pytest", "scikit-learn"]
+test = ["pytest", "pytest-timeout"]
+# Reference implementations some tests compare against; they skip without them.
+compare = ["scikit-learn", "scipy"]
+
+# The version comes from the git tag: pushing v0.1.0 builds and publishes 0.1.0.
+[tool.setuptools_scm]
+version_file = "src/ndbscan/_version.py"
+local_scheme = "no-local-version"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -37,8 +44,13 @@ where = ["src"]
 build = "cp310-* cp311-* cp312-* cp313-* cp314-*"
 skip = ["*-musllinux*"]
 build-frontend = "build"
-test-requires = ["pytest", "scikit-learn"]
-test-command = "pytest -q {project}/tests"
+test-requires = ["pytest", "pytest-timeout", "scikit-learn", "scipy"]
+test-command = "pytest -q {project}/tests --timeout=600"
+
+# scikit-learn and scipy may have no wheels for Windows on ARM: test without them.
+[[tool.cibuildwheel.overrides]]
+select = "*-win_arm64"
+test-requires = ["pytest", "pytest-timeout"]
 
 [tool.cibuildwheel.macos]
 environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

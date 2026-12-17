@@ -1,0 +1,92 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+        # Floor and ceiling of the supported range (pyproject.toml).
+        python-version: ["3.10", "3.14"]
+        exclude:
+          # No scipy or scikit-learn wheels for Windows ARM on 3.10.
+          - os: windows-11-arm
+            python-version: "3.10"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the version comes from git tags
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build and install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -v -e ".[test]"
+
+      - name: Install the reference implementations
+        # scikit-learn, scipy and dbscan back the comparison tests, which skip without
+        # them (some have no wheels on every platform; dbscan builds from source).
+        continue-on-error: true
+        run: |
+          python -m pip install scikit-learn scipy
+          python -m pip install dbscan
+
+      - name: Run tests
+        run: pytest -q --timeout=600 --timeout-method=thread --junitxml=junit.xml
+
+      - name: Run tests on one thread
+        if: matrix.python-version == '3.14'
+        env:
+          NDBSCAN_NUM_THREADS: "1"
+        run: pytest -q --timeout=600 --timeout-method=thread -k "not thread and not concurrent and not idle"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit-${{ matrix.os }}-${{ matrix.python-version }}
+          path: junit.xml
+          if-no-files-found: warn
+
+  sanitizers:
+    name: AddressSanitizer and UndefinedBehaviorSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build with sanitizers
+        env:
+          NDBSCAN_SANITIZE: "1"
+          CC: gcc
+          CXX: g++
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -v -e ".[test,compare]"
+      - name: Run tests under the sanitizers
+        # Python itself is not built with ASan: preload the runtime, and do not report
+        # the interpreter's deliberate leaks.
+        run: |
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so):$(gcc -print-file-name=libubsan.so)"
+          export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1
+          export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+          pytest -q --timeout=1200 -p no:cacheprovider

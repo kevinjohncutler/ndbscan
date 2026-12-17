@@ -48,3 +48,4 @@ build/
 src/ndbscan/_backend/_impl*.so
 src/ndbscan/_backend/_impl*.pyd
 local/
+src/ndbscan/_version.py

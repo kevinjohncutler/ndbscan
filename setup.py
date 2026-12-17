@@ -17,9 +17,15 @@ else:
     if march:
         compile_args.append(f"-march={march}")
     link_args = ["-pthread"]
+    if os.environ.get("NDBSCAN_SANITIZE"):
+        # CI: AddressSanitizer and UndefinedBehaviorSanitizer (run with the ASan
+        # runtime preloaded into Python).
+        flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=undefined", "-O1", "-g"]
+        compile_args = [a for a in compile_args if a != "-O3"] + flags
+        link_args += ["-fsanitize=address,undefined"]
     if sys.platform == "darwin":
         compile_args.append("-mmacosx-version-min=11.0")
-    elif sys.platform.startswith("linux"):
+    elif sys.platform.startswith("linux") and not os.environ.get("NDBSCAN_SANITIZE"):
         link_args.append("-Wl,--strip-all")
 
 
