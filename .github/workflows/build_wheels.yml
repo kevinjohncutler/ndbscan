@@ -1,148 +1,111 @@
-# https://github.com/pypa/cibuildwheel/blob/main/examples/github-deploy.yml
-# except no Windows
-name: build
+name: Build wheels
 
-# Build on every branch push, tag push, and pull request change:
-on: [push, pull_request]
-# Alternatively, to publish when a (published) GitHub Release is created, use the following:
-# on:
-#   push:
-#   pull_request:
-#   release:
-#     types:
-#       - published
+# Wheels for Linux, macOS and Windows on every push and pull request. Publishing
+# happens only on a version tag or a manual run that asks for it.
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish target"
+        type: choice
+        required: true
+        default: "none"
+        options: ["none", "testpypi", "pypi"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build_and_test:
-    name: Build executable and run test
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build
-        run: |
-          mkdir build
-          cd build
-          cmake ..
-          make -j
-
-      - name: Test
-        run: |
-          cd build
-          ctest --no-tests=error --output-on-failure
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: executable
-          path: ./build/executable/dbscan
-
-  generate_matrix:
-    name: Generate Matrix
-    runs-on: ubuntu-latest
-
-    outputs:
-      OSES: ${{ steps.development.outputs.OSES || steps.production.outputs.OSES }}
-      CIBW_ARCHS_LINUX: ${{ steps.development.outputs.CIBW_ARCHS_LINUX || steps.production.outputs.CIBW_ARCHS_LINUX }}
-
-    steps:
-    - name: Development
-      id: development
-      if: "!startsWith(github.ref, 'refs/tags/v')"
-      run: |
-        echo 'OSES=["ubuntu-latest"]' >> $GITHUB_OUTPUT
-        echo 'CIBW_ARCHS_LINUX="auto"' >> $GITHUB_OUTPUT
-
-    - name: Production
-      id: production
-      if: startsWith(github.ref, 'refs/tags/v')
-      run: |
-        echo 'OSES=["ubuntu-latest", "macos-latest"]' >> $GITHUB_OUTPUT
-        echo 'CIBW_ARCHS_LINUX="auto aarch64"' >> $GITHUB_OUTPUT
-
   build_wheels:
-    needs: [generate_matrix]
-    name: Build wheels on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
+    name: ${{ matrix.cell.os }} ${{ matrix.cell.arch }} ${{ matrix.python }}
+    runs-on: ${{ matrix.cell.os }}
+    timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
-        os: ${{ fromJson(needs.generate_matrix.outputs.OSES) }}
-
+        python: ["cp310", "cp311", "cp312", "cp313", "cp314"]
+        cell:
+          - {os: ubuntu-latest, arch: x86_64}
+          - {os: ubuntu-24.04-arm, arch: aarch64}
+          - {os: windows-latest, arch: AMD64}
+          - {os: windows-11-arm, arch: ARM64}
+          - {os: macos-latest, arch: arm64}
+          - {os: macos-15-intel, arch: x86_64}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Set up QEMU
-        if: runner.os == 'Linux' && startsWith(github.ref, 'refs/tags/v')
-        uses: docker/setup-qemu-action@v2
+      - name: Build and test wheels
+        uses: pypa/cibuildwheel@v4.2.0
         with:
-          platforms: all
-
-      - name: Build wheels
-        uses: pypa/cibuildwheel@v2.17.0
+          output-dir: ./wheelhouse
         env:
-          CIBW_ARCHS_MACOS: "x86_64 arm64"
-          CIBW_ARCHS_LINUX: ${{ fromJson(needs.generate_matrix.outputs.CIBW_ARCHS_LINUX) }}
-          CIBW_TEST_REQUIRES: "pytest scikit-learn"
-          CIBW_BEFORE_BUILD: "pip install numpy>=2.0.0"
-          CIBW_TEST_COMMAND: "pytest {package}/test"
-          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-*"
+          CIBW_ARCHS: ${{ matrix.cell.arch }}
+          CIBW_BUILD: "${{ matrix.python }}-*"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}
+          name: wheels-${{ matrix.cell.os }}-${{ matrix.cell.arch }}-${{ matrix.python }}
           path: ./wheelhouse/*.whl
+          if-no-files-found: error
 
   build_sdist:
-    name: Build source distribution
+    name: Build sdist
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          fetch-depth: 0
-
+          python-version: "3.13"
       - name: Build sdist
-        run: pipx run build --sdist
-
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist
       - uses: actions/upload-artifact@v4
         with:
           name: sdist
           path: ./dist/*.tar.gz
+          if-no-files-found: error
 
-  upload_pypi:
+  publish_testpypi:
+    name: Publish to TestPyPI
     needs: [build_wheels, build_sdist]
     runs-on: ubuntu-latest
-    # upload to PyPI on every tag starting with 'v'
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    # alternatively, to publish when a GitHub Release is created, use the following rule:
-    # if: github.event_name == 'release' && github.event.action == 'published'
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'testpypi'
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/ndbscan
+    permissions:
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: wheels-ubuntu-latest
-          path: dist/wheels
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
 
+  publish_pypi:
+    name: Publish to PyPI
+    needs: [build_wheels, build_sdist]
+    runs-on: ubuntu-latest
+    if: >
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'pypi')
+    environment:
+      name: pypi
+      url: https://pypi.org/p/ndbscan
+    permissions:
+      id-token: write
+    steps:
       - uses: actions/download-artifact@v4
         with:
-          name: wheels-macos-latest
-          path: dist/wheels
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: sdist
-          path: dist/sdist
-
-      - name: Combine artifacts for PyPI upload
-        run: |
-          mv dist/wheels/* dist/
-          mv dist/sdist/* dist/
-          rm -rf dist/wheels dist/sdist
-
-      - uses: pypa/gh-action-pypi-publish@v1.5.0
-        with:
-          user: __token__
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          # To test: repository_url: https://test.pypi.org/legacy/
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

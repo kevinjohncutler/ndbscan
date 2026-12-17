@@ -3,6 +3,15 @@ import pytest
 
 import ndbscan
 
+INDEXES = ["stencil", "tree"]
+
+
+@pytest.fixture(params=INDEXES)
+def index(request, monkeypatch):
+    """Run the test with each neighbor index (the default is a fixed rule by dimension)."""
+    monkeypatch.setenv("NDBSCAN_INDEX", request.param)
+    return request.param
+
 
 def reference(X, eps, min_samples):
     """Brute-force DBSCAN with ndbscan's conventions, for small inputs.
@@ -58,7 +67,7 @@ def check(X, eps, min_samples, **kw):
 
 @pytest.mark.parametrize("d", [1, 2, 3, 4, 5, 6, 8, 9, 12])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_matches_reference(d, dtype):
+def test_matches_reference(d, dtype, index):
     rng = np.random.default_rng(d)
     X = blobs(600, d, rng).astype(dtype)
     eps = 0.5 * np.sqrt(d)
@@ -67,7 +76,7 @@ def test_matches_reference(d, dtype):
 
 
 @pytest.mark.parametrize("d", [2, 3, 4, 6])
-def test_lattice_ties(d):
+def test_lattice_ties(d, index):
     # Points exactly eps apart: the boundary case of the neighbor test.
     side = {2: 12, 3: 6, 4: 4, 6: 3}[d]
     grid = np.stack(np.meshgrid(*[np.arange(side)] * d, indexing="ij"), -1).reshape(-1, d)
@@ -78,14 +87,14 @@ def test_lattice_ties(d):
             check(X.astype(np.float32), eps, m)
 
 
-def test_offset_and_scale():
+def test_offset_and_scale(index):
     rng = np.random.default_rng(3)
     X = blobs(500, 3, rng)
     for shift, scale in [(0, 1), (-1e4, 1), (1e6, 1), (0, 1e-3), (5e3, 1e3)]:
         check(X * scale + shift, 0.7 * scale, 5)
 
 
-def test_dense_clusters_like_omnipose():
+def test_dense_clusters_like_omnipose(index):
     # Converged flow endpoints: thousands of points piled within a pixel.
     rng = np.random.default_rng(4)
     for d in (2, 3):
@@ -94,7 +103,7 @@ def test_dense_clusters_like_omnipose():
         check(X.astype(np.float32), np.sqrt(2), 5)
 
 
-def test_threads_do_not_change_results():
+def test_threads_do_not_change_results(index):
     rng = np.random.default_rng(5)
     for d in (2, 3, 5):
         X = blobs(200_000, d, rng, centers=200, spread=0.3, box=60)
@@ -119,7 +128,7 @@ def test_matches_sklearn_core_points():
         np.testing.assert_array_equal(labels == -1, sk.labels_ == -1)
 
 
-def test_edge_cases():
+def test_edge_cases(index):
     empty = ndbscan.DBSCAN(np.zeros((0, 3)), 1.0, 5)
     assert empty[0].shape == (0,) and empty[1].shape == (0,)
     check(np.zeros((1, 2)), 1.0, 1)
@@ -144,3 +153,19 @@ def test_input_types():
         out = ndbscan.DBSCAN(np.asarray(variant), 0.5, 5)
         np.testing.assert_array_equal(out[0], ref[0])
     np.testing.assert_array_equal(ndbscan.DBSCAN(X[::2], 0.5, 5)[0], ndbscan.DBSCAN(X[::2].copy(), 0.5, 5)[0])
+
+
+def test_indexes_agree_at_scale(monkeypatch):
+    # Every index gives identical results on inputs too large for the brute-force
+    # reference (a border point beside a cell's core points once exposed a tree bug).
+    rng = np.random.default_rng(8)
+    for d in (2, 3, 4, 5):
+        X = blobs(300_000, d, rng, centers=300, spread=0.5, box=80)
+        eps = 0.25 * np.sqrt(d)
+        outs = []
+        for index in INDEXES:
+            monkeypatch.setenv("NDBSCAN_INDEX", index)
+            outs.append(ndbscan.DBSCAN(X, eps, 10))
+        for out in outs[1:]:
+            np.testing.assert_array_equal(out[1], outs[0][1])
+            np.testing.assert_array_equal(out[0], outs[0][0])

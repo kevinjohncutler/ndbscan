@@ -1,179 +1,100 @@
-# Theoretically-Efficient and Practical Parallel DBSCAN
+# ndbscan
 
-[![arXiv](https://img.shields.io/badge/arXiv-1912.06255-b31b1b.svg)](https://arxiv.org/abs/1912.06255)
-[![build](https://github.com/wangyiqiu/dbscan-python/actions/workflows/build_wheels.yml/badge.svg)](https://github.com/wangyiqiu/dbscan-python/actions/workflows/build_wheels.yml)
+Exact, parallel DBSCAN for points in any number of dimensions, with wheels for
+Linux, macOS, and Windows.
 
-## Overview
+```python
+from ndbscan import DBSCAN
 
-This repository hosts fast parallel DBSCAN clustering code for low dimensional Euclidean space. The code automatically uses the available threads on a parallel shared-memory machine to speedup DBSCAN clustering. It stems from a paper presented in SIGMOD'20: [Theoretically Efficient and Practical Parallel DBSCAN](https://dl.acm.org/doi/10.1145/3318464.3380582).
-
-Our software on 1 thread is on par with all serial state-of-the-art DBSCAN packages, and provides additional speedup via multi-threading. Below, we show a simple benchmark comparing our code with the DBSCAN implementation of Sklearn, tested on a 6-core computer with 2-way hyperthreading using a 2-dimensional data set with 50000 data points, where both implementation uses all available threads. Our implementation is more than **32x** faster. We also show a visualization of the clustering result on a smaller data set.
-
-Data sets with dimensionality 2 - 20 are supported by default, which can be modified by modifying ``DBSCAN_MIN_DIMS`` and ``DBSCAN_MAX_DIMS`` in the [source code](https://github.com/wangyiqiu/dbscan-python/blob/master/include/dbscan/capi.h).
-
-<p float="left">
-<img src="https://raw.githubusercontent.com/wangyiqiu/dbscan-python/0.0.12-dev/compare.png" alt="timing" width="300"/>
-<img src="https://raw.githubusercontent.com/wangyiqiu/dbscan-python/0.0.12-dev/example.png" alt="example" width="300"/>
-</p>
-
-## Tutorial
-
-### Option 1: Use the Python binding
-
-There are two ways to install it:
-
-* Install it using PyPI: ``pip3 install --user dbscan`` (you can find the wheels [here](https://pypi.org/project/dbscan/#files)).
-* To build from scratch for testing: ``pip3 install -e .`` from the project root directory.
-
-An example for using the Python module is provided in ``example.py``. It generates the clustering example above.
-
-#### Python API
-
-```
-from dbscan import DBSCAN
 labels, core_samples_mask = DBSCAN(X, eps=0.3, min_samples=10)
 ```
 
-#### Input
+`X` has shape `(n_points, n_dims)`, float32 or float64 (other types are converted to
+float64). `labels` is int32: -1 for noise, and 0, 1, ... for clusters.
+`core_samples_mask` is a bool array. The call is the same as the `dbscan` package's,
+so `from ndbscan import DBSCAN` replaces `from dbscan import DBSCAN`.
 
-* ``X``: A 2-D Numpy array containing the input data points. The first dimension of ``X`` is the number of data points ``n``, and the second dimension is the data set dimensionality (the maximum supported dimensionality is 20).
-* ``eps``: The epsilon parameter (default 0.5).
-* ``min_samples``: The minPts parameter (default 5).
+## What you get
 
-#### Output
+- **The same answer as scikit-learn.** Core points and clusters match
+  `sklearn.cluster.DBSCAN` exactly, and clusters are numbered the same way (by their
+  lowest-index core point). The one freedom DBSCAN leaves, a border point within
+  `eps` of two clusters, goes to the cluster of its nearest core point.
+- **Results that do not depend on the thread count.**
+- **Every dimension.** Compiled for 1 to 8 dimensions, any other count at run time.
+- **Idle threads that sleep.** Nothing spins after a call returns.
 
-* ``labels``: A length ``n`` Numpy array (``dtype=np.int32``) containing cluster IDs of the data points, in the same ordering as the input data. Noise points are given a pseudo-ID of ``-1``.
-* ``core_samples_mask``: A length ``n`` Numpy array (``dtype=np.bool``) masking the core points, in the same ordering as the input data.
+`n_threads=` sets the thread count for one call; the `NDBSCAN_NUM_THREADS`
+environment variable sets the default (all cores otherwise).
 
-We provide a complete example below that generates a toy data set, computes the DBSCAN clustering, and visualizes the result as shown in the plot above.
+## How it works
 
-```
-import numpy as np
-from sklearn.datasets import make_blobs
-from sklearn.preprocessing import StandardScaler
+The algorithm is the grid method of Wang, Gu, and Shun
+([SIGMOD 2020](https://doi.org/10.1145/3318464.3380582)), whose
+[dbscan](https://github.com/wangyiqiu/dbscan-python) package this project started
+from. Space is cut into cells of side just under `eps / sqrt(d)`, so that any two
+points in a cell are neighbors:
 
-# #############################################################################
-# Generate sample data
-centers = [[1, 1], [-1, -1], [1, -1]]
-X, labels_true = make_blobs(n_samples=750, centers=centers, cluster_std=0.4,
-                            random_state=0)
-X = StandardScaler().fit_transform(X)
+1. Points are grouped by cell with a parallel radix sort of integer cell keys.
+2. A cell with at least `min_samples` points is all core points. In the other cells,
+   each point counts its neighbors in the cells that can hold any, nearest cells
+   first, and stops at `min_samples`.
+3. Cells with core points are joined by a lock-free union-find when some pair of
+   their core points is within `eps`.
+4. Each remaining point joins the cluster of its nearest core point within `eps`, or
+   stays noise.
 
-# #############################################################################
-# Compute DBSCAN
+Neighbor cells come from a stencil of cell offsets (rows of cells, one hash lookup
+per row) in up to 4 dimensions, and from a tree over the cells' bounding boxes
+above that, where a stencil grows too large.
 
-# direct call of the C API:
-from dbscan import DBSCAN
-labels, core_samples_mask = DBSCAN(X, eps=0.3, min_samples=10)
+## Speed
 
-# OR calling our sklearn API:
-# from dbscan import sklDBSCAN as DBSCAN
-# db = DBSCAN(eps=0.3, min_samples=10).fit(X)
-# core_samples_mask = np.zeros_like(db.labels_, dtype=bool)
-# core_samples_mask[db.core_sample_indices_] = True
-# labels = db.labels_
+Milliseconds on an Apple M1 Ultra (20 cores), median of 5 runs, against `dbscan`
+1.0.0 with all threads (`bench/bench.py`):
 
-# #############################################################################
-# Plot result
-import matplotlib.pyplot as plt
+| Data | Points | ndbscan | dbscan 1.0.0 |
+|---|---|---|---|
+| Dense piles, 2D | 300,000 | 7.3 | 9.7 |
+| Dense piles, 3D | 1,500,000 | 17.3 | 67.8 |
+| Dense piles, 4D | 1,500,000 | 66.1 | 116.5 |
+| Clusters with noise, 2D | 1,000,000 | 12.7 | 38.4 |
+| Clusters with noise, 3D | 1,000,000 | 72.8 | 163.9 |
+| Clusters with noise, 4D | 1,000,000 | 264.4 | 276.3 |
+| Clusters with noise, 6D | 500,000 | 107.8 | 122.3 |
+| Clusters with noise, 8D | 300,000 | 70.0 | 70.9 |
+| Uniform, 2D | 1,000,000 | 27.8 | 103.9 |
+| Uniform, 3D | 1,000,000 | 91.0 | 226.0 |
+| Uniform, 6D | 300,000 | 479.2 | 769.2 |
 
-n_clusters_ = len(set(labels)) - (1 if -1 in labels else 0)
-n_noise_ = list(labels).count(-1)
-# Black removed and is used for noise instead.
-unique_labels = set(labels)
-colors = [plt.cm.Spectral(each)
-          for each in np.linspace(0, 1, len(unique_labels))]
-for k, col in zip(unique_labels, colors):
-    if k == -1:
-        # Black used for noise.
-        col = [0, 0, 0, 1]
-    class_member_mask = (labels == k)
-    xy = X[class_member_mask & core_samples_mask]
-    plt.plot(xy[:, 0], xy[:, 1], 'o', markerfacecolor=tuple(col),
-             markeredgecolor='k', markersize=14)
-    xy = X[class_member_mask & ~core_samples_mask]
-    plt.plot(xy[:, 0], xy[:, 1], 'o', markerfacecolor=tuple(col),
-             markeredgecolor='k', markersize=6)
-plt.title('Estimated number of clusters: %d' % n_clusters_)
-plt.show()
-```
+"Dense piles" are shaped like the converged pixel positions that
+[Omnipose](https://github.com/kevinjohncutler/omnipose) clusters: thousands of points
+within a pixel of each other.
 
-### Option 2: Use the binary executable
+In 3 or more dimensions `dbscan` 1.0.0 also returns different results from
+scikit-learn, for example 2,417 wrong core points and 822 clusters instead of 814
+on the 4D set above: its neighbor search misses some cells that can hold neighbors.
 
-Compile and run the program:
+## Building from source
 
-```
-mkdir build
-cd build
-cmake ..
-cd executable
-make -j # this will take a while
-./dbscan -eps 0.1 -minpts 10 -o clusters.txt <data-file>
+```bash
+pip install .           # or: pip install -e . for development
+pytest tests
 ```
 
-The `<data-file>` can be any CSV-like point data file, where each line contains a data point -- see an example [here](https://github.com/wangyiqiu/hdbscan/blob/main/example-data.csv). The data file can be either with or without header. The cluster output `clusters.txt` will contain a cluster ID on each line (other than the first-line header), giving a cluster assignment in the same ordering as the input file. A noise point will have a cluster ID of `-1`.
+A C++17 compiler is needed. `NDBSCAN_MARCH=native` tunes a source build for the
+machine it is built on.
 
-### Option 3: Include directly in your own C++ program
+## License and citation
 
-Create your own caller header and source file by instantiating the DBSCAN template function in "dbscan/algo.h".
-
-dbscan.h:
-```c++
-template<int dim>
-int DBSCAN(int n, double* PF, double epsilon, int minPts, bool* coreFlagOut, int* coreFlag, int* cluster);
-
-// equivalent to
-// int DBSCAN(intT n, floatT PF[n][dim], double epsilon, intT minPts, bool coreFlagOut[n], intT coreFlag[n], intT cluster[n])
-// if C++ syntax was a little more flexible
-
-template<>
-int DBSCAN<3>(int n, double* PF, double epsilon, int minPts, bool* coreFlagOut, int* coreFlag, int* cluster);
-```
-
-dbscan.cpp:
-```c++
-#include "dbscan/algo.h"
-#include "dbscan.h"
-```
-
-Calling the instantiated function:
-```c++
-int n = ...; // number of data points
-double data[n][3] = ...; // data points
-int labels[n]; // label ids get saved here
-bool core_samples[n]; // a flag determining whether or not the sample is a core sample is saved here
-{
-  int ignore[n];
-  DBSCAN<3>(n, (void*)data, 70, 100, core_samples, ignore, labels);
-}
-```
-
-Doing this will only compile the function for the number of dimensions that you want, which saves on compilation time.
-
-You can also include the "dbscan/capi.h" and define your own ``DBSCAN_MIN_DIMS`` and ``DBSCAN_MAX_DIMS`` macros the same way the Python extension uses it. The function exported has the following signature.
-```c++
-extern "C" int DBSCAN(int dim, int n, double* PF, double epsilon, int minPts, bool* coreFlag, int* cluster);
-```
-
-Right now, the only two files that are guaranteed to remain in the C/C++ API are "dbscan/algo.h" and "dbscan/capi.h" and the functions named DBSCAN within.
-
-## Citation
-
-If you use our work in a publication, we would appreciate citations:
+MIT. If you use this in a publication, please cite the algorithm's paper:
 
     @inproceedings{wang2020theoretically,
       author = {Wang, Yiqiu and Gu, Yan and Shun, Julian},
       title = {Theoretically-Efficient and Practical Parallel DBSCAN},
       year = {2020},
-      isbn = {9781450367356},
       publisher = {Association for Computing Machinery},
-      address = {New York, NY, USA},
-      url = {https://doi.org/10.1145/3318464.3380582},
       doi = {10.1145/3318464.3380582},
       booktitle = {Proceedings of the 2020 ACM SIGMOD International Conference on Management of Data},
-      pages = {2555–2571},
-      numpages = {17},
-      keywords = {parallel algorithms, spatial clustering, DBScan},
-      location = {Portland, OR, USA},
-      series = {SIGMOD ’20}
+      pages = {2555--2571},
     }

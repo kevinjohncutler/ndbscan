@@ -1,0 +1,3 @@
+include LICENSE README.md
+recursive-include cpp *.hpp *.cpp
+recursive-include tests *.py

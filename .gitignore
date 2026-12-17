@@ -47,3 +47,4 @@ build/
 *.egg-info/
 src/ndbscan/_backend/_impl*.so
 src/ndbscan/_backend/_impl*.pyd
+local/

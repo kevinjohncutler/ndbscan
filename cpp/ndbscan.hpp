@@ -5,19 +5,22 @@
 // started from. Space is cut into cells of side just under eps / sqrt(d), so any two
 // points in one cell are neighbors:
 //
-//   1. Points are grouped by cell with a parallel radix sort of integer cell keys.
+//   1. Points are grouped by cell with a parallel radix sort of integer cell keys
+//      (lexicographic in the cell coordinates).
 //   2. A cell holding at least min_samples points is all core points. In the other
 //      cells each point counts its neighbors in the cells that can hold any.
 //   3. Cells with core points are joined with a lock-free union-find whenever some
 //      pair of their core points is within eps.
 //   4. Each other point takes the cluster of its nearest core point within eps.
 //
-// Neighbor cells come from a precomputed stencil in 1 to 4 dimensions (one hash
-// lookup per row of cells) and from a k-d tree over the cells above that, where a
-// stencil grows too large. Results do not depend on the thread count: clusters are
-// numbered in order of their lowest-index core point, as scikit-learn numbers them,
-// and a border point within eps of several clusters takes the nearest core point
-// (ties to the lower label).
+// Neighbor cells come from one of two indexes. Up to 4 dimensions, a stencil: the
+// cell offsets that can hold neighbors, by rows of cells with one hash lookup per
+// row, nearest first. From 5 dimensions (and for sparse 4-D data), where a stencil
+// grows too large, a tree over the boxes of the cells' points that prunes on real
+// distances. Results do not depend on the index or on the thread count: clusters
+// are numbered in order of their lowest-index core point, as scikit-learn numbers
+// them, and a border point within eps of several clusters takes the nearest core
+// point (ties to the lower label).
 
 #pragma once
 
@@ -34,6 +37,7 @@
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -198,7 +202,7 @@ class Engine {
   void run(std::int32_t* labels, bool* core_out) {
     if (n_ == 0) return;
     // NDBSCAN_TIMING=1 prints the time of each phase to stderr.
-    static const bool timing = std::getenv("NDBSCAN_TIMING") != nullptr;
+    const bool timing = std::getenv("NDBSCAN_TIMING") != nullptr;
     auto t = std::chrono::steady_clock::now();
     auto phase = [&](const char* name) {
       if (!timing) return;
@@ -215,6 +219,7 @@ class Engine {
     mark_core();
     phase("core");
     group_core_first();
+    build_core_index();
     phase("group");
     connect();
     phase("connect");
@@ -223,7 +228,7 @@ class Engine {
     assign_border_and_write(labels, core_out);
     phase("border");
     if (timing)
-      std::fprintf(stderr, "  %zu points, %zu cells, %s\n", n_, ncell_, use_stencil() ? "stencil" : "tree");
+      std::fprintf(stderr, "  %zu points, %zu cells, %s\n", n_, ncell_, mode_ == Index::stencil ? "stencil" : "tree");
   }
 
  private:
@@ -317,8 +322,8 @@ class Engine {
     if (tol_ > 0.01) throw std::invalid_argument("eps is too small for the coordinate magnitudes");
     side_ = eps_ / std::sqrt(double(dd)) * (1 - tol_);
     inv_side_ = 1 / side_;
-    // Cells whose separation measure sum(max(|offset| - 1, 0)^2) is at most this hold
-    // possible neighbors (see neighbor_measure).
+    // Cells whose separation measure sum(max(|offset| - 1, 0)^2) is at most this can
+    // hold points within eps of each other (see Trie).
     reach_ = std::int64_t(std::floor(double(dd) / ((1 - tol_) * (1 - tol_)) * (1 + 1e-12)));
     eps_in2_ = eps2_ * (1 - tol_) * (1 - tol_);
     eps_out2_ = eps2_ * (1 + tol_) * (1 + tol_);
@@ -326,23 +331,27 @@ class Engine {
     ext_.resize(dd);
     for (int k = 0; k < dd; ++k) {
       const double cells = std::floor((max[k] - min_[k]) * inv_side_) + 1;
-      if (cells > 9e18) throw std::invalid_argument("eps is too small for the extent of the data");
+      if (cells > 4e18) throw std::invalid_argument("eps is too small for the extent of the data");
       ext_[k] = std::int64_t(cells);
     }
-    // Pack cell coordinates into one 64-bit key when the grid fits.
-    packed_ = true;
-    std::uint64_t total = 1;
-    const std::uint64_t limit = std::uint64_t(1) << 62;
-    for (int k = 0; k < dd && packed_; ++k) {
-      if (std::uint64_t(ext_[k]) > limit / total) packed_ = false;
-      else total *= std::uint64_t(ext_[k]);
-    }
-    stride_.assign(dd, 1);
-    for (int k = dd - 2; k >= 0; --k) stride_[k] = packed_ ? stride_[k + 1] * ext_[k + 1] : 0;
-    key_bits_ = 64;
-    if (packed_) {
-      key_bits_ = 1;
-      while (key_bits_ < 64 && (total - 1) >> key_bits_) ++key_bits_;
+    // Sort keys: consecutive axes packed into 64-bit words, last axis fastest, so the
+    // sort order is lexicographic in the cell coordinates.
+    groups_.clear();
+    for (int k = 0; k < dd;) {
+      Group g{k, k, 1, {}};
+      std::uint64_t total = 1;
+      while (g.end < dd && std::uint64_t(ext_[g.end]) <= (std::uint64_t(1) << 62) / total)
+        total *= std::uint64_t(ext_[g.end++]);
+      if (g.end == g.begin) {
+        g.end = g.begin + 1;
+        total = std::uint64_t(ext_[g.begin]);
+      }
+      g.stride.assign(g.end - g.begin, 1);
+      for (int a = g.end - g.begin - 2; a >= 0; --a)
+        g.stride[a] = g.stride[a + 1] * std::uint64_t(ext_[g.begin + a + 1]);
+      while (g.bits < 64 && ((total - 1) >> g.bits)) ++g.bits;
+      groups_.push_back(g);
+      k = g.end;
     }
   }
 
@@ -351,67 +360,37 @@ class Engine {
     return std::min(std::max<std::int64_t>(c, 0), ext_[k] - 1);
   }
 
-  std::uint64_t cell_key(const T* p) const {
-    const int dd = dim();
-    if (packed_) {
-      std::uint64_t key = 0;
-      for (int k = 0; k < dd; ++k) key += std::uint64_t(cell_coord(p, k)) * std::uint64_t(stride_[k]);
-      return key;
-    }
-    std::uint64_t h = 0x9E3779B97F4A7C15ull;
-    for (int k = 0; k < dd; ++k) {
-      h ^= std::uint64_t(cell_coord(p, k)) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
-      h *= 0xBF58476D1CE4E5B9ull;
-      h ^= h >> 31;
-    }
-    return h;
+  struct Group {
+    int begin, end, bits;
+    std::vector<std::uint64_t> stride;
+  };
+
+  std::uint64_t group_key(const T* p, const Group& g) const {
+    std::uint64_t key = 0;
+    for (int k = g.begin; k < g.end; ++k) key += std::uint64_t(cell_coord(p, k)) * g.stride[k - g.begin];
+    return key;
   }
 
   // ---- 2. sort points by cell, copy them in that order, find the cells
   void sort_into_cells() {
     const int dd = dim();
-    std::vector<std::uint64_t> key(n_);
     orig_.resize(n_);
-    w_.for_each(n_, 1 << 14, [&](size_t i) {
-      key[i] = cell_key(&X_[i * dd]);
-      orig_[i] = index_t(i);
-    });
-    radix_sort(w_, key, orig_, key_bits_);
-
-    if (!packed_) {
-      // Hashed keys: a run of equal hashes may mix cells. Order such runs by coordinates.
-      for (size_t b = 0; b < n_;) {
-        size_t e = b + 1;
-        while (e < n_ && key[e] == key[b]) ++e;
-        if (e - b > 1) {
-          bool mixed = false;
-          for (size_t i = b + 1; i < e && !mixed; ++i)
-            for (int k = 0; k < dd && !mixed; ++k)
-              mixed = cell_coord(&X_[size_t(orig_[i]) * dd], k) != cell_coord(&X_[size_t(orig_[b]) * dd], k);
-          if (mixed)
-            std::stable_sort(orig_.begin() + b, orig_.begin() + e, [&](index_t x, index_t y) {
-              for (int k = 0; k < dd; ++k) {
-                const auto cx = cell_coord(&X_[size_t(x) * dd], k);
-                const auto cy = cell_coord(&X_[size_t(y) * dd], k);
-                if (cx != cy) return cx < cy;
-              }
-              return false;
-            });
-        }
-        b = e;
-      }
+    std::iota(orig_.begin(), orig_.end(), index_t(0));
+    std::vector<std::uint64_t> key(n_);
+    for (size_t g = groups_.size(); g-- > 0;) {  // least significant group first
+      w_.for_each(n_, 1 << 14, [&](size_t i) { key[i] = group_key(&X_[size_t(orig_[i]) * dd], groups_[g]); });
+      radix_sort(w_, key, orig_, groups_[g].bits);
     }
-
     P_.resize(n_ * dd);
     w_.for_each(n_, 1 << 14, [&](size_t i) {
       std::memcpy(&P_[i * dd], &X_[size_t(orig_[i]) * dd], sizeof(T) * dd);
     });
 
-    // Cell boundaries: where the key (or, for hashed keys, the coordinates) change.
+    // A cell starts where the key changes (with one group) or any coordinate does.
+    const bool one = groups_.size() == 1;
     auto starts_cell = [&](size_t i) {
       if (i == 0) return true;
-      if (key[i] != key[i - 1]) return true;
-      if (packed_) return false;
+      if (one) return key[i] != key[i - 1];
       for (int k = 0; k < dd; ++k)
         if (cell_coord(pt(i), k) != cell_coord(pt(i - 1), k)) return true;
       return false;
@@ -447,272 +426,362 @@ class Engine {
   //
   // Two cells whose coordinates differ by `offset` can hold points within eps of each
   // other only if sum(max(|offset_k| - 1, 0)^2) <= reach_.
-  std::int64_t neighbor_measure(const std::int64_t* a, const std::int64_t* b) const {
-    std::int64_t s = 0;
-    for (int k = 0; k < dim(); ++k) {
-      const std::int64_t g = std::max<std::int64_t>(std::abs(a[k] - b[k]) - 1, 0);
-      s += g * g;
+  //
+  // Stencil over rows of cells (1 to 4 dimensions, one sort key). Cells are sorted
+  // by packed key, so a row (all coordinates but the last) is a contiguous run of
+  // cells sorted by the last coordinate. A query visits a fixed list of row offsets,
+  // nearest first, with one hash lookup per row.
+  class Stencil {
+   public:
+    void build(const Engine& g, const std::vector<index_t>& cells) {
+      const int dd = g.dim();
+      lead_ = dd - 1;
+      last_ = dd - 1;
+      cell_ = cells;
+      last_coord_.resize(cells.size());
+      for (size_t i = 0; i < cells.size(); ++i) last_coord_[i] = g.cc(cells[i])[last_];
+      // Row key: the packed key without the last axis.
+      row_stride_.assign(lead_, 0);
+      for (int k = 0; k < lead_; ++k) row_stride_[k] = std::int64_t(g.groups_[0].stride[k] / g.groups_[0].stride[last_]);
+      auto row_key = [&](size_t i) {
+        std::int64_t r = 0;
+        for (int k = 0; k < lead_; ++k) r += g.cc(cells[i])[k] * row_stride_[k];
+        return std::uint64_t(r);
+      };
+      row_start_.clear();
+      std::vector<std::uint64_t> keys;
+      for (size_t i = 0; i < cells.size();) {
+        const std::uint64_t r = row_key(i);
+        size_t e = i + 1;
+        while (e < cells.size() && row_key(e) == r) ++e;
+        row_start_.push_back(index_t(i));
+        keys.push_back(r);
+        i = e;
+      }
+      row_start_.push_back(index_t(cells.size()));
+      size_t cap = 16;
+      while (cap < 2 * keys.size()) cap <<= 1;
+      mask_ = cap - 1;
+      hash_key_.assign(cap, 0);
+      hash_row_.assign(cap, 0);
+      for (size_t r = 0; r < keys.size(); ++r) {
+        size_t h = hash64(keys[r]) & mask_;
+        while (hash_key_[h]) h = (h + 1) & mask_;
+        hash_key_[h] = keys[r] + 1;
+        hash_row_[h] = index_t(r);
+      }
+      // Row offsets within reach, nearest first.
+      const std::int64_t reach = g.reach_;
+      std::int64_t span = 1;
+      while (span * span <= reach) ++span;
+      std::vector<std::int64_t> delta(lead_, -span);
+      offsets_.clear();
+      for (;;) {
+        std::int64_t used = 0;
+        for (int k = 0; k < lead_; ++k) {
+          const std::int64_t gap = std::max<std::int64_t>(std::abs(delta[k]) - 1, 0);
+          used += gap * gap;
+        }
+        if (used <= reach) {
+          Offset o{};
+          o.used = used;
+          std::int64_t m = 1;
+          while (m * m <= reach - used) ++m;
+          o.reach = m;
+          bool decided = false;
+          for (int k = 0; k < lead_; ++k) {
+            o.delta[k] = delta[k];
+            o.key_delta += delta[k] * row_stride_[k];
+            o.dist += delta[k] * delta[k];
+            if (!decided && delta[k] != 0) {
+              o.before = delta[k] < 0;
+              decided = true;
+            }
+          }
+          o.same = !decided;
+          offsets_.push_back(o);
+        }
+        int k = 0;
+        while (k < lead_ && delta[k] == span) delta[k++] = -span;
+        if (k == lead_) break;
+        ++delta[k];
+      }
+      std::stable_sort(offsets_.begin(), offsets_.end(),
+                       [](const Offset& a, const Offset& b) { return a.dist < b.dist; });
+      ext_ = g.ext_;
     }
-    return s;
-  }
 
-  bool use_stencil() const { return packed_ && D >= 1 && D <= 4; }
+    // Calls f(cell) for each indexed cell within reach of coordinates x, nearest rows
+    // first, until f returns true. With `before`, only cells before x.
+    template <class F>
+    void for_each(const std::int64_t* x, bool before, F& f) const {
+      if (cell_.empty()) return;
+      std::int64_t center = 0;
+      for (int k = 0; k < lead_; ++k) center += x[k] * row_stride_[k];
+      const std::int64_t xl = x[last_];
+      for (const Offset& o : offsets_) {
+        if (before && !o.same && !o.before) continue;
+        bool inside = true;
+        for (int k = 0; k < lead_; ++k) {
+          const std::int64_t v = x[k] + o.delta[k];
+          inside &= v >= 0 && v < ext_[k];
+        }
+        if (!inside) continue;
+        const std::int64_t row = find(std::uint64_t(center + o.key_delta));
+        if (row < 0) continue;
+        const std::int64_t lo = xl - o.reach, hi = before && o.same ? xl - 1 : xl + o.reach;
+        index_t b = row_start_[row], e = row_start_[row + 1];
+        for (index_t top = e; top - b > 8;) {
+          const index_t mid = b + (top - b) / 2;
+          if (last_coord_[mid] < lo) b = mid + 1;
+          else top = mid;
+        }
+        for (index_t i = b; i < e; ++i) {
+          if (last_coord_[i] < lo) continue;
+          if (last_coord_[i] > hi) break;
+          if (f(cell_[i])) return;
+        }
+      }
+    }
 
-  void build_neighbor_index() {
-    if (use_stencil())
-      build_rows();
-    else
-      build_tree();
-  }
+   private:
+    struct Offset {
+      std::int64_t delta[4] = {0, 0, 0, 0};
+      std::int64_t key_delta = 0, reach = 0, used = 0, dist = 0;
+      bool before = false, same = false;
+    };
 
-  // Stencil mode. Cells are sorted by packed key, so a row (all coordinates but the
-  // last) is a contiguous run of cells sorted by the last coordinate.
-  struct RowOffset {
-    std::int64_t delta[4];  // offsets of the leading coordinates
-    std::int64_t key_delta;  // change in row key
-    std::int64_t reach;      // largest |last offset| for this row
-    bool before;             // lexicographically before the center row
+    static std::uint64_t hash64(std::uint64_t x) {
+      x ^= x >> 33;
+      x *= 0xff51afd7ed558ccdull;
+      x ^= x >> 33;
+      return x;
+    }
+
+    std::int64_t find(std::uint64_t key) const {
+      size_t h = hash64(key) & mask_;
+      while (hash_key_[h]) {
+        if (hash_key_[h] == key + 1) return hash_row_[h];
+        h = (h + 1) & mask_;
+      }
+      return -1;
+    }
+
+    int lead_ = 0, last_ = 0;
+    std::vector<index_t> cell_, row_start_, hash_row_;
+    std::vector<std::int64_t> last_coord_, row_stride_, ext_;
+    std::vector<std::uint64_t> hash_key_;
+    std::vector<Offset> offsets_;
+    size_t mask_ = 0;
   };
 
-  void build_rows() {
-    const int dd = dim();
-    const int lead = dd - 1;
-    // Rows
-    auto row_key = [&](index_t c) {
-      std::int64_t r = 0;
-      for (int k = 0; k < lead; ++k) r += cc(c)[k] * (stride_[k] / ext_[dd - 1]);
-      return std::uint64_t(r);
-    };
-    row_of_.resize(ncell_);
-    for (size_t c = 0; c < ncell_;) {
-      size_t e = c + 1;
-      const std::uint64_t r = row_key(index_t(c));
-      while (e < ncell_ && row_key(index_t(e)) == r) ++e;
-      for (size_t j = c; j < e; ++j) row_of_[j] = index_t(row_start_.size());
-      row_start_.push_back(index_t(c));
-      row_keys_.push_back(r);
-      c = e;
-    }
-    row_start_.push_back(index_t(ncell_));
-    // Hash table row key -> row
-    size_t cap = 16;
-    while (cap < 2 * row_keys_.size()) cap <<= 1;
-    hash_mask_ = cap - 1;
-    hash_key_.assign(cap, 0);
-    hash_row_.assign(cap, 0);
-    for (size_t r = 0; r < row_keys_.size(); ++r) {
-      size_t h = hash64(row_keys_[r]) & hash_mask_;
-      while (hash_key_[h]) h = (h + 1) & hash_mask_;
-      hash_key_[h] = row_keys_[r] + 1;
-      hash_row_[h] = index_t(r);
-    }
-    // Stencil rows
-    std::int64_t span = 1;
-    while ((span) * (span) <= reach_) ++span;  // |offset| - 1 <= sqrt(reach)
-    std::vector<std::int64_t> delta(lead, -span);
-    rows_.clear();
-    for (;;) {
-      std::int64_t used = 0;
-      for (int k = 0; k < lead; ++k) {
-        const std::int64_t g = std::max<std::int64_t>(std::abs(delta[k]) - 1, 0);
-        used += g * g;
-      }
-      if (used <= reach_) {
-        RowOffset r{};
-        std::int64_t last = 0;
-        while ((last) * (last) <= reach_ - used) ++last;  // max |offset_last| - 1 = last - 1
-        r.reach = last;
-        r.key_delta = 0;
-        bool before = false, decided = false;
-        for (int k = 0; k < lead; ++k) {
-          r.delta[k] = delta[k];
-          r.key_delta += delta[k] * (stride_[k] / ext_[dd - 1]);
-          if (!decided && delta[k] != 0) {
-            before = delta[k] < 0;
-            decided = true;
-          }
+  // Bounding-volume tree over cells, by the boxes of their points. Prunes on real
+  // distances, so it stays tight in many dimensions where the cell stencil does not.
+  // Built in parallel: cells sorted along a Morton curve of their grid coordinates
+  // and cut into spatially coherent chunks, one median-split subtree per chunk, and
+  // a balanced tree over the chunk roots.
+  class BoxTree {
+   public:
+    void build(const Engine& g, const std::vector<index_t>& cells) {
+      g_ = &g;
+      dd_ = g.dim();
+      const size_t m = cells.size();
+      cell_ = cells;
+      nodes_.clear();
+      root_ = -1;
+      if (m == 0) return;
+      // Morton order: `bits` per axis, coordinates shifted down to fit.
+      const int bits = std::max(1, std::min(21, 64 / dd_));
+      std::vector<int> shift(dd_, 0);
+      for (int k = 0; k < dd_; ++k)
+        while ((g.ext_[k] - 1) >> (bits + shift[k])) ++shift[k];
+      std::vector<std::uint64_t> code(m);
+      g.w_.for_each(m, 1 << 12, [&](size_t i) {
+        const std::int64_t* x = g.cc(cells[i]);
+        std::uint64_t c = 0;
+        for (int b = bits - 1; b >= 0; --b)
+          for (int k = 0; k < dd_; ++k) c = (c << 1) | ((std::uint64_t(x[k]) >> (shift[k] + b)) & 1);
+        code[i] = c;
+      });
+      radix_sort(g.w_, code, cell_, std::min(64, bits * dd_));
+      // Chunks, each with its own block of nodes.
+      const size_t chunks = std::max<size_t>(1, std::min(g.w_.threads() * 8, m / (4 * kLeaf)));
+      std::vector<size_t> begin(chunks + 1), base(chunks + 1);
+      for (size_t c = 0; c <= chunks; ++c) begin[c] = m * c / chunks;
+      base[0] = 0;
+      for (size_t c = 0; c < chunks; ++c) base[c + 1] = base[c] + 2 * ((begin[c + 1] - begin[c]) / (kLeaf / 2) + 1);
+      const size_t total = base[chunks] + 2 * chunks;
+      nodes_.resize(total);
+      lo_.resize(total * dd_);
+      hi_.resize(total * dd_);
+      std::vector<std::int32_t> roots(chunks);
+      g.w_.for_each(chunks, 1, [&](size_t c) {
+        std::int32_t next = std::int32_t(base[c]);
+        roots[c] = grow(index_t(begin[c]), index_t(begin[c + 1]), next);
+      });
+      // Balanced tree over the chunk roots.
+      std::int32_t next = std::int32_t(base[chunks]);
+      while (roots.size() > 1) {
+        std::vector<std::int32_t> up;
+        for (size_t i = 0; i + 1 < roots.size(); i += 2) {
+          const std::int32_t v = next++;
+          join(v, roots[i], roots[i + 1]);
+          up.push_back(v);
         }
-        r.before = before;
-        rows_.push_back(r);
+        if (roots.size() % 2) up.push_back(roots.back());
+        roots.swap(up);
       }
-      int k = 0;
-      while (k < lead && delta[k] == span) delta[k++] = -span;
-      if (k == lead) break;
-      ++delta[k];
+      root_ = roots[0];
     }
+
+    // Calls f(cell) for cells whose box comes within sqrt(reach2) of box [l, h] (a
+    // point when l == h), nearer subtrees first, until f returns true. With `before`
+    // (a cell index), only cells below it.
+    template <class F>
+    void near_box(const T* l, const T* h, double reach2, index_t before, F& f) const {
+      if (root_ < 0 || g_->box_dist2(l, h, lo(root_), hi(root_)) > reach2) return;
+      std::int32_t stack[160];
+      int top = 0;
+      stack[top++] = root_;
+      while (top) {
+        const Node& n = nodes_[stack[--top]];
+        if (n.left < 0) {
+          for (index_t i = n.begin; i < n.end; ++i) {
+            const index_t c = cell_[i];
+            if (c < before && g_->box_dist2(l, h, g_->lo(c), g_->hi(c)) <= reach2 && f(c)) return;
+          }
+          continue;
+        }
+        const double dl = g_->box_dist2(l, h, lo(n.left), hi(n.left));
+        const double dr = g_->box_dist2(l, h, lo(n.right), hi(n.right));
+        // (not near/far: Windows headers define those as macros)
+        const std::int32_t closer = dl <= dr ? n.left : n.right, farther = dl <= dr ? n.right : n.left;
+        if (std::max(dl, dr) <= reach2) stack[top++] = farther;
+        if (std::min(dl, dr) <= reach2) stack[top++] = closer;
+      }
+    }
+
+   private:
+    struct Node {
+      index_t begin, end;
+      std::int32_t left, right;  // -1 for leaves
+    };
+    static constexpr index_t kLeaf = 8;
+
+    const T* lo(std::int32_t v) const { return &lo_[size_t(v) * dd_]; }
+    const T* hi(std::int32_t v) const { return &hi_[size_t(v) * dd_]; }
+
+    // Median-split subtree over cell_[b, e), nodes taken from `next` onward.
+    std::int32_t grow(index_t b, index_t e, std::int32_t& next) {
+      const std::int32_t v = next++;
+      nodes_[v] = {b, e, -1, -1};
+      T* l = &lo_[size_t(v) * dd_];
+      T* h = &hi_[size_t(v) * dd_];
+      for (int k = 0; k < dd_; ++k) {
+        l[k] = std::numeric_limits<T>::infinity();
+        h[k] = -std::numeric_limits<T>::infinity();
+      }
+      for (index_t i = b; i < e; ++i)
+        for (int k = 0; k < dd_; ++k) {
+          l[k] = std::min(l[k], g_->lo(cell_[i])[k]);
+          h[k] = std::max(h[k], g_->hi(cell_[i])[k]);
+        }
+      if (e - b <= kLeaf) return v;
+      int axis = 0;
+      for (int k = 1; k < dd_; ++k)
+        if (double(h[k]) - l[k] > double(h[axis]) - l[axis]) axis = k;
+      const index_t mid = b + (e - b) / 2;
+      std::nth_element(cell_.begin() + b, cell_.begin() + mid, cell_.begin() + e, [&](index_t x, index_t y) {
+        return double(g_->lo(x)[axis]) + g_->hi(x)[axis] < double(g_->lo(y)[axis]) + g_->hi(y)[axis];
+      });
+      const std::int32_t left = grow(b, mid, next);
+      const std::int32_t right = grow(mid, e, next);
+      nodes_[v].left = left;
+      nodes_[v].right = right;
+      return v;
+    }
+
+    void join(std::int32_t v, std::int32_t a, std::int32_t b) {
+      nodes_[v] = {0, 0, a, b};
+      for (int k = 0; k < dd_; ++k) {
+        lo_[size_t(v) * dd_ + k] = std::min(lo(a)[k], lo(b)[k]);
+        hi_[size_t(v) * dd_ + k] = std::max(hi(a)[k], hi(b)[k]);
+      }
+    }
+
+    const Engine* g_ = nullptr;
+    int dd_ = 0;
+    std::int32_t root_ = -1;
+    std::vector<index_t> cell_;
+    std::vector<Node> nodes_;
+    std::vector<T> lo_, hi_;
+  };
+
+  enum class Index { stencil, tree };
+
+  // The neighbor index: the stencil up to 3 dimensions, the tree from 5, and in 4
+  // the stencil when cells hold 1.5 points or more on average (it enumerates many
+  // empty cells around isolated points, where the tree is faster). These follow
+  // benchmarks on dense, clustered and uniform data. NDBSCAN_INDEX=stencil|tree
+  // overrides the choice, for benchmarks and tests.
+  Index choose_index() const {
+    const bool stencil_ok = D >= 1 && D <= 4 && groups_.size() == 1;
+    if (const char* e = std::getenv("NDBSCAN_INDEX")) {
+      const std::string v(e);
+      if (v == "stencil" && stencil_ok) return Index::stencil;
+      if (v == "tree") return Index::tree;
+    }
+    if (!stencil_ok) return Index::tree;
+    if (dim() <= 3) return Index::stencil;
+    return 2 * n_ >= 3 * ncell_ ? Index::stencil : Index::tree;
   }
 
-  static std::uint64_t hash64(std::uint64_t x) {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdull;
-    x ^= x >> 33;
-    return x;
+  void build_neighbor_index() {
+    mode_ = choose_index();
+    std::vector<index_t> all(ncell_);
+    std::iota(all.begin(), all.end(), index_t(0));
+    if (mode_ == Index::stencil) all_stencil_.build(*this, all);
+    if (mode_ == Index::tree) all_tree_.build(*this, all);
   }
 
-  std::int64_t find_row(std::uint64_t key) const {
-    size_t h = hash64(key) & hash_mask_;
-    while (hash_key_[h]) {
-      if (hash_key_[h] == key + 1) return hash_row_[h];
-      h = (h + 1) & hash_mask_;
-    }
-    return -1;
+  // Cells with core points. The tree always gets its own index (cell boxes have
+  // shrunk to the core points); the grid indexes only when core cells are a minority.
+  void build_core_index() {
+    std::vector<index_t> cells;
+    for (size_t c = 0; c < ncell_; ++c)
+      if (ncore_[c]) cells.push_back(index_t(c));
+    core_only_ = mode_ == Index::tree || cells.size() < ncell_ * 3 / 4;
+    if (!core_only_) return;
+    if (mode_ == Index::stencil) core_stencil_.build(*this, cells);
+    if (mode_ == Index::tree) core_tree_.build(*this, cells);
   }
 
   // Calls f(j) for each cell j that can hold neighbors of points in cell c, c itself
-  // included. With `before`, only cells j < c.
+  // included; with `before`, only cells j < c. `with_core` restricts to cells with core
+  // points.
   template <class F>
-  void for_each_neighbor(index_t c, bool before, F&& f) const {
-    if (use_stencil())
-      stencil_neighbors(c, before, f);
-    else
-      tree_neighbors(c, before, f);
-  }
-
-  template <class F>
-  void stencil_neighbors(index_t c, bool before, F& f) const {
-    const int dd = dim();
-    const int lead = dd - 1;
-    const std::int64_t* x = cc(c);
-    const std::int64_t center = row_keys_[row_of_[c]];
-    const std::int64_t xl = x[dd - 1];
-    for (const RowOffset& r : rows_) {
-      const bool same = r.key_delta == 0 && std::all_of(r.delta, r.delta + lead, [](std::int64_t v) { return v == 0; });
-      if (before && !same && !r.before) continue;
-      bool inside = true;
-      for (int k = 0; k < lead; ++k) {
-        const std::int64_t v = x[k] + r.delta[k];
-        inside &= v >= 0 && v < ext_[k];
-      }
-      if (!inside) continue;
-      const std::int64_t row = same ? std::int64_t(row_of_[c]) : find_row(std::uint64_t(center + r.key_delta));
-      if (row < 0) continue;
-      const std::int64_t lo_last = xl - r.reach, hi_last = before && same ? xl - 1 : xl + r.reach;
-      index_t b = row_start_[row], e = row_start_[row + 1];
-      for (index_t hi = e; hi - b > 8;) {  // first cell with last coordinate >= lo_last
-        const index_t mid = b + (hi - b) / 2;
-        if (cc(mid)[dd - 1] < lo_last) b = mid + 1;
-        else hi = mid;
-      }
-      for (index_t j = b; j < e; ++j) {
-        const std::int64_t l = cc(j)[dd - 1];
-        if (l < lo_last) continue;
-        if (l > hi_last) break;
-        f(j);
-      }
+  void for_each_neighbor(index_t c, bool before, bool with_core, F&& f) const {
+    if (with_core && !core_only_) {
+      auto g = [&](index_t j) { return ncore_[j] && f(j); };
+      all_neighbors(c, before, g);
+      return;
+    }
+    const bool core = with_core;
+    switch (mode_) {
+      case Index::stencil:
+        (core ? core_stencil_ : all_stencil_).for_each(cc(c), before, f);
+        break;
+      case Index::tree:
+        (core ? core_tree_ : all_tree_).near_box(lo(c), hi(c), eps_out2_, before ? c : ~index_t(0), f);
+        break;
     }
   }
 
-  // Tree mode: a k-d tree over the integer coordinates of the cells.
-  struct Node {
-    index_t begin, end;
-    std::int32_t left, right;  // -1 for leaves
-  };
-  static constexpr index_t kLeaf = 12;
-
-  void build_tree() {
-    const int dd = dim();
-    tree_cells_.resize(ncell_);
-    std::iota(tree_cells_.begin(), tree_cells_.end(), index_t(0));
-    const size_t max_nodes = 2 * (ncell_ / (kLeaf / 2) + 1) + 1;
-    nodes_.resize(max_nodes);
-    node_lo_.resize(max_nodes * dd);
-    node_hi_.resize(max_nodes * dd);
-    next_node_.store(0);
-    // Build the top of the tree serially, then the subtrees in parallel.
-    std::vector<std::pair<std::int32_t, std::int32_t>> pending;  // (node, depth)
-    const size_t serial_size = std::max<size_t>(ncell_ / (w_.threads() * 8), 4 * kLeaf);
-    const std::int32_t root = new_node(0, index_t(ncell_));
-    std::vector<std::int32_t> stack{root};
-    while (!stack.empty()) {
-      const std::int32_t v = stack.back();
-      stack.pop_back();
-      if (nodes_[v].end - nodes_[v].begin > serial_size) {
-        split_node(v);
-        if (nodes_[v].left >= 0) {
-          stack.push_back(nodes_[v].left);
-          stack.push_back(nodes_[v].right);
-        }
-      } else {
-        pending.emplace_back(v, 0);
-      }
-    }
-    w_.for_each(pending.size(), 1, [&](size_t i) {
-      std::vector<std::int32_t> st{pending[i].first};
-      while (!st.empty()) {
-        const std::int32_t v = st.back();
-        st.pop_back();
-        split_node(v);
-        if (nodes_[v].left >= 0) {
-          st.push_back(nodes_[v].left);
-          st.push_back(nodes_[v].right);
-        }
-      }
-    });
-    tree_root_ = root;
-  }
-
-  std::int32_t new_node(index_t b, index_t e) {
-    const int dd = dim();
-    const std::int32_t v = next_node_.fetch_add(1, std::memory_order_relaxed);
-    nodes_[v] = {b, e, -1, -1};
-    std::int64_t* l = &node_lo_[size_t(v) * dd];
-    std::int64_t* h = &node_hi_[size_t(v) * dd];
-    for (int k = 0; k < dd; ++k) l[k] = h[k] = cc(tree_cells_[b])[k];
-    for (index_t i = b + 1; i < e; ++i)
-      for (int k = 0; k < dd; ++k) {
-        const std::int64_t x = cc(tree_cells_[i])[k];
-        l[k] = std::min(l[k], x);
-        h[k] = std::max(h[k], x);
-      }
-    return v;
-  }
-
-  void split_node(std::int32_t v) {
-    const int dd = dim();
-    const index_t b = nodes_[v].begin, e = nodes_[v].end;
-    if (e - b <= kLeaf) return;
-    const std::int64_t* l = &node_lo_[size_t(v) * dd];
-    const std::int64_t* h = &node_hi_[size_t(v) * dd];
-    int axis = 0;
-    for (int k = 1; k < dd; ++k)
-      if (h[k] - l[k] > h[axis] - l[axis]) axis = k;
-    if (h[axis] == l[axis]) return;  // all cells equal: cannot happen, cells are distinct
-    const index_t m = b + (e - b) / 2;
-    std::nth_element(tree_cells_.begin() + b, tree_cells_.begin() + m, tree_cells_.begin() + e,
-                     [&](index_t x, index_t y) { return cc(x)[axis] < cc(y)[axis]; });
-    nodes_[v].left = new_node(b, m);
-    nodes_[v].right = new_node(m, e);
-  }
-
   template <class F>
-  void tree_neighbors(index_t c, bool before, F& f) const {
-    const int dd = dim();
-    const std::int64_t* x = cc(c);
-    std::int32_t stack[128];
-    int top = 0;
-    stack[top++] = tree_root_;
-    while (top) {
-      const std::int32_t v = stack[--top];
-      const std::int64_t* l = &node_lo_[size_t(v) * dd];
-      const std::int64_t* h = &node_hi_[size_t(v) * dd];
-      std::int64_t s = 0;
-      for (int k = 0; k < dd && s <= reach_; ++k) {
-        const std::int64_t gap = x[k] < l[k] ? l[k] - x[k] : (x[k] > h[k] ? x[k] - h[k] : 0);
-        const std::int64_t g = std::max<std::int64_t>(gap - 1, 0);
-        s += g * g;
-      }
-      if (s > reach_) continue;
-      const Node& node = nodes_[v];
-      if (node.left < 0) {
-        for (index_t i = node.begin; i < node.end; ++i) {
-          const index_t j = tree_cells_[i];
-          if (before && j >= c) continue;
-          if (neighbor_measure(x, cc(j)) <= reach_) f(j);
-        }
-      } else {
-        stack[top++] = node.right;
-        stack[top++] = node.left;
-      }
+  void all_neighbors(index_t c, bool before, F& f) const {
+    switch (mode_) {
+      case Index::stencil: all_stencil_.for_each(cc(c), before, f); break;
+      case Index::tree: all_tree_.near_box(lo(c), hi(c), eps_out2_, before ? c : ~index_t(0), f); break;
     }
   }
 
@@ -728,10 +797,28 @@ class Engine {
           std::fill(&core_[start_[c]], &core_[start_[c]] + nc, std::uint8_t(1));
           continue;
         }
+        if (nc == 1) {
+          // One point: count while enumerating, nearest cells first, and stop early.
+          const T* p = pt(start_[c]);
+          size_t count = 1;
+          for_each_neighbor(c, false, false, [&](index_t j) {
+            if (j == c || min_dist2(p, lo(j), hi(j)) > eps_out2_) return false;
+            if (max_dist2(p, lo(j), hi(j)) <= eps_in2_) {
+              count += size(j);
+            } else {
+              for (index_t q = start_[j]; q < start_[j + 1] && count < min_samples_; ++q)
+                count += dist2(p, pt(q)) <= eps2_;
+            }
+            return count >= min_samples_;
+          });
+          core_[start_[c]] = count >= min_samples_;
+          continue;
+        }
         nbrs.clear();
         nbrs.push_back(c);
-        for_each_neighbor(c, false, [&](index_t j) {
+        for_each_neighbor(c, false, false, [&](index_t j) {
           if (j != c) nbrs.push_back(j);
+          return false;
         });
         for (index_t i = start_[c]; i < start_[c + 1]; ++i) {
           const T* p = pt(i);
@@ -788,11 +875,11 @@ class Engine {
       for (size_t ci = cb; ci < ce; ++ci) {
         const index_t c = index_t(ci);
         if (!ncore_[c]) continue;
-        for_each_neighbor(c, true, [&](index_t j) {
-          if (!ncore_[j]) return;
-          if (box_dist2(lo(c), hi(c), lo(j), hi(j)) > eps_out2_) return;
-          if (uf_->find(c) == uf_->find(j)) return;
+        for_each_neighbor(c, true, true, [&](index_t j) {
+          if (box_dist2(lo(c), hi(c), lo(j), hi(j)) > eps_out2_) return false;
+          if (uf_->find(c) == uf_->find(j)) return false;
           if (linked(c, j, a, b)) uf_->unite(c, j);
+          return false;
         });
       }
     });
@@ -896,6 +983,7 @@ class Engine {
   void assign_border_and_write(std::int32_t* labels, bool* core_out) {
     w_.for_chunks(ncell_, 16, [&](size_t, size_t cb, size_t ce) {
       std::vector<index_t> nbrs;
+      std::vector<T> bl(dim()), bh(dim());
       for (size_t ci = cb; ci < ce; ++ci) {
         const index_t c = index_t(ci), b = start_[c], e = start_[c + 1];
         for (index_t i = b; i < b + ncore_[c]; ++i) {
@@ -904,9 +992,17 @@ class Engine {
         }
         if (ncore_[c] == e - b) continue;
         nbrs.clear();
-        for_each_neighbor(c, false, [&](index_t j) {
-          if (ncore_[j]) nbrs.push_back(j);
-        });
+        auto add = [&](index_t j) {
+          nbrs.push_back(j);
+          return false;
+        };
+        if (mode_ == Index::tree) {
+          // The cell's box has shrunk to its core points: query with the box of the rest.
+          box_of(pt(b + ncore_[c]), e - b - ncore_[c], bl.data(), bh.data());
+          core_tree_.near_box(bl.data(), bh.data(), eps_out2_, ~index_t(0), add);
+        } else {
+          for_each_neighbor(c, false, true, add);
+        }
         for (index_t i = b + ncore_[c]; i < e; ++i) {
           const T* p = pt(i);
           double best = std::numeric_limits<double>::infinity();
@@ -937,9 +1033,8 @@ class Engine {
   const Workers& w_;
 
   std::vector<double> min_;
-  std::vector<std::int64_t> ext_, stride_;
-  bool packed_ = true;
-  int key_bits_ = 64;
+  std::vector<std::int64_t> ext_;
+  std::vector<Group> groups_;
   std::int64_t reach_ = 0;
 
   std::vector<T> P_;            // points in cell order
@@ -951,19 +1046,10 @@ class Engine {
   std::vector<T> lo_, hi_;      // cell -> box of its points (core points once grouped)
   std::vector<index_t> ncore_;
 
-  // stencil mode
-  std::vector<RowOffset> rows_;
-  std::vector<index_t> row_of_, row_start_;
-  std::vector<std::uint64_t> row_keys_, hash_key_;
-  std::vector<index_t> hash_row_;
-  size_t hash_mask_ = 0;
-
-  // tree mode
-  std::vector<index_t> tree_cells_;
-  std::vector<Node> nodes_;
-  std::vector<std::int64_t> node_lo_, node_hi_;
-  std::atomic<std::int32_t> next_node_{0};
-  std::int32_t tree_root_ = 0;
+  Index mode_ = Index::stencil;
+  Stencil all_stencil_, core_stencil_;
+  BoxTree all_tree_, core_tree_;
+  bool core_only_ = false;
 
   std::unique_ptr<UnionFind> uf_;
   std::vector<std::int32_t> label_of_root_, cell_label_;
