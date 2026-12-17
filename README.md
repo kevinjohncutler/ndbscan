@@ -1,5 +1,8 @@
 # ndbscan
 
+[![Tests](https://github.com/kevinjohncutler/ndbscan/actions/workflows/tests.yml/badge.svg)](https://github.com/kevinjohncutler/ndbscan/actions/workflows/tests.yml)
+[![Build wheels](https://github.com/kevinjohncutler/ndbscan/actions/workflows/build_wheels.yml/badge.svg)](https://github.com/kevinjohncutler/ndbscan/actions/workflows/build_wheels.yml)
+
 Exact, parallel DBSCAN for points in any number of dimensions, with wheels for
 Linux, macOS, and Windows.
 
@@ -78,9 +81,12 @@ on the 4D set above: its neighbor search misses some cells that can hold neighbo
 ## Building from source
 
 ```bash
-pip install .           # or: pip install -e . for development
+pip install -e ".[test,compare]"
 pytest tests
 ```
+
+The tests compare against a brute-force reference, scikit-learn, scipy, and (in 2D)
+the `dbscan` package, and run every check with each neighbor index.
 
 A C++17 compiler is needed. `NDBSCAN_MARCH=native` tunes a source build for the
 machine it is built on.
