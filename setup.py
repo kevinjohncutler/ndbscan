@@ -1,87 +1,63 @@
-import setuptools
-from setuptools.extension import Extension
-import setuptools_scm
-import numpy
-
-import ast
-import glob
-import json
-import sys
+"""Build the C++ engine as ndbscan._backend._impl."""
 import os
+import sys
 
-# Override wheel's default ABI tag.
-try:
-    if sys.implementation.name != 'cpython': raise
-    import wheel.bdist_wheel
+from pybind11.setup_helpers import Pybind11Extension, build_ext
+from setuptools import setup
 
-    current_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
-    old_initialize_options = wheel.bdist_wheel.bdist_wheel.initialize_options
-    def initialize_options(self):
-        old_initialize_options(self)
-        self.py_limited_api = current_tag
-    wheel.bdist_wheel.bdist_wheel.initialize_options = initialize_options
-except:
-    # Give up if it doesn't work. Not a big deal.
-    pass
+# NDBSCAN_MARCH=<arch> sets -march (wheels use a portable floor); NDBSCAN_MARCH=native
+# tunes a source build for this machine. Unset: the compiler's default target.
+march = os.environ.get("NDBSCAN_MARCH")
 
-if os.name == 'nt':
-    # Windows compile time arguments
-    extra_compile_args = ["/std:c++17", "/Ot"]
+if sys.platform == "win32":
+    compile_args = ["/std:c++17", "/O2", "/EHsc", "/DNOMINMAX", "/DWIN32_LEAN_AND_MEAN"]
+    link_args = []
 else:
-    # Mac/Linux GCC compile time arguments
-    extra_compile_args = ["-std=c++17", "-pthread", "-g", "-O3", "-fPIC", "-Wno-unused"]
-depends = [f for f in glob.glob('include/**', recursive=True) if not os.path.isdir(f)]
+    compile_args = ["-std=c++17", "-O3", "-fvisibility=hidden"]
+    if march:
+        compile_args.append(f"-march={march}")
+    link_args = ["-pthread"]
+    if sys.platform == "darwin":
+        compile_args.append("-mmacosx-version-min=11.0")
+    elif sys.platform.startswith("linux"):
+        link_args.append("-Wl,--strip-all")
 
-version = setuptools_scm.get_version()
 
-with open("README.md", "r", encoding="utf-8") as fh:
-    long_description = fh.read()
+class BuildExt(build_ext):
+    def build_extensions(self):
+        # A Python built against an Xcode SDK that has since been replaced passes
+        # -isysroot to a directory that no longer exists, and the build then cannot
+        # find the C++ headers. Drop such flags so the compiler's own SDK is used.
+        if sys.platform == "darwin":
+            for attr in ("compiler", "compiler_so", "compiler_cxx", "compiler_so_cxx",
+                         "linker_so", "linker_so_cxx", "linker_exe", "linker_exe_cxx"):
+                args = getattr(self.compiler, attr, None)
+                if not args:
+                    continue
+                kept = []
+                skip = False
+                for i, a in enumerate(args):
+                    if skip:
+                        skip = False
+                        continue
+                    if a == "-isysroot" and i + 1 < len(args) and not os.path.isdir(args[i + 1]):
+                        skip = True
+                        continue
+                    kept.append(a)
+                setattr(self.compiler, attr, kept)
+        super().build_extensions()
 
-setuptools.setup(
-    name="dbscan",
-    version=version,
-    packages=('dbscan',),
-    package_dir={'dbscan': 'pythonmodule'},
-    ext_modules=[Extension(
-        "dbscan._dbscan",
-        ["src/dbscanmodule.cpp", "src/capi.cpp"],
-        language = 'c++',
-        extra_compile_args=extra_compile_args,
-        include_dirs=[numpy.get_include(), 'include'],
-        depends=depends,
-        py_limited_api=True,
-        define_macros=[
-            ('NPY_NO_DEPRECATED_API', 'NPY_1_7_API_VERSION'),
-            # ('DBSCAN_VERSION', json.dumps(version)),
-        ]
-    )],
-    python_requires=f'>={sys.version_info.major}.{sys.version_info.minor},<4',
-    install_requires=['numpy>=2.0.0'],
-    extras_require={
-        'scikit-learn': ['scikit-learn'],
-        'example': ['scikit-learn', 'matplotlib'],
-    },
-    zip_safe=False,
 
-    # To be removed when setuptools is good enough to support pyproject.toml
-    # completely.
-    author="Yiqiu Wang",
-    author_email="yiqiu_wang@icloud.com",
-    description="Theoretically efficient and practical parallel DBSCAN",
-    long_description=long_description,
-    long_description_content_type="text/markdown",
-    keywords='cluster clustering density dbscan',
-    url="https://github.com/wangyiqiu/dbscan-python",
-    license='MIT',
-    classifiers=[
-        'Development Status :: 2 - Pre-Alpha',
-        'Intended Audience :: Science/Research',
-        'Intended Audience :: Developers',
-        "License :: OSI Approved :: MIT License",
-        'Programming Language :: C++',
-        'Programming Language :: Python :: 3.8',
-        'Topic :: Software Development',
-        'Topic :: Scientific/Engineering',
-        "Operating System :: POSIX :: Linux",
+setup(
+    ext_modules=[
+        Pybind11Extension(
+            "ndbscan._backend._impl",
+            ["cpp/binding.cpp"],
+            include_dirs=["cpp"],
+            extra_compile_args=compile_args,
+            extra_link_args=link_args,
+            cxx_std=17,
+        )
     ],
+    cmdclass={"build_ext": BuildExt},
 )

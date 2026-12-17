@@ -41,3 +41,9 @@ dbscan/build/
 dbscan.egg-info/
 __pycache__
 pythonmodule/_version.py
+
+# ndbscan
+build/
+*.egg-info/
+src/ndbscan/_backend/_impl*.so
+src/ndbscan/_backend/_impl*.pyd
