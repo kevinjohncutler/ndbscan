@@ -40,6 +40,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "threadpool.hpp"
@@ -102,16 +103,47 @@ class Workers {
   size_t threads_;
 };
 
+// An allocator whose resize() leaves new elements of trivial types uninitialized.
+// Large buffers use it so that the parallel loop that first writes them also takes
+// their page faults, spread over all threads, instead of one thread zeroing them all
+// first (tens of milliseconds for a million points on Linux).
+template <class T>
+struct NoInit : std::allocator<T> {
+  NoInit() = default;
+  template <class U>
+  NoInit(const NoInit<U>&) noexcept {}
+  template <class U>
+  struct rebind {
+    using other = NoInit<U>;
+  };
+  template <class U>
+  void construct(U* p) noexcept(std::is_nothrow_default_constructible<U>::value) {
+    ::new (static_cast<void*>(p)) U;
+  }
+  template <class U, class... A>
+  void construct(U* p, A&&... a) {
+    ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
+  }
+};
+// Not on macOS, where page faults taken by many threads of one process contend in the
+// kernel and one thread zero-filling first is faster (15% on dense 5D input).
+#if defined(__APPLE__)
+template <class T>
+using buffer = std::vector<T>;
+#else
+template <class T>
+using buffer = std::vector<T, NoInit<T>>;
+#endif
+
 // Stable parallel LSD radix sort of (key, value) pairs on the low `bits` bits of key.
-inline void radix_sort(const Workers& w, std::vector<std::uint64_t>& key, std::vector<index_t>& val,
-                       int bits) {
+inline void radix_sort(const Workers& w, buffer<std::uint64_t>& key, buffer<index_t>& val, int bits) {
   const size_t n = key.size();
   if (n < (size_t(1) << 14)) {
     std::vector<index_t> order(n);
     std::iota(order.begin(), order.end(), index_t(0));
     std::stable_sort(order.begin(), order.end(), [&](index_t a, index_t b) { return key[a] < key[b]; });
-    std::vector<std::uint64_t> k2(n);
-    std::vector<index_t> v2(n);
+    buffer<std::uint64_t> k2(n);
+    buffer<index_t> v2(n);
     for (size_t i = 0; i < n; ++i) {
       k2[i] = key[order[i]];
       v2[i] = val[order[i]];
@@ -122,8 +154,8 @@ inline void radix_sort(const Workers& w, std::vector<std::uint64_t>& key, std::v
   }
   constexpr int R = 11;
   constexpr size_t B = size_t(1) << R;
-  std::vector<std::uint64_t> k2(n);
-  std::vector<index_t> v2(n);
+  buffer<std::uint64_t> k2(n);
+  buffer<index_t> v2(n);
   const auto s = w.split(n, size_t(1) << 15);
   std::vector<size_t> hist(s.count * B);
   for (int shift = 0; shift < bits; shift += R) {
@@ -377,7 +409,7 @@ class Engine {
     const int dd = dim();
     orig_.resize(n_);
     std::iota(orig_.begin(), orig_.end(), index_t(0));
-    std::vector<std::uint64_t> key(n_);
+    buffer<std::uint64_t> key(n_);
     for (size_t g = groups_.size(); g-- > 0;) {  // least significant group first
       w_.for_each(n_, 1 << 14, [&](size_t i) { key[i] = group_key(&X_[size_t(orig_[i]) * dd], groups_[g]); });
       radix_sort(w_, key, orig_, groups_[g].bits);
@@ -587,7 +619,7 @@ class Engine {
       g_ = &g;
       dd_ = g.dim();
       const size_t m = cells.size();
-      cell_ = cells;
+      cell_.assign(cells.begin(), cells.end());
       nodes_.clear();
       root_ = -1;
       if (m == 0) return;
@@ -596,7 +628,7 @@ class Engine {
       std::vector<int> shift(dd_, 0);
       for (int k = 0; k < dd_; ++k)
         while ((g.ext_[k] - 1) >> (bits + shift[k])) ++shift[k];
-      std::vector<std::uint64_t> code(m);
+      buffer<std::uint64_t> code(m);
       g.w_.for_each(m, 1 << 12, [&](size_t i) {
         const std::int64_t* x = g.cc(cells[i]);
         std::uint64_t c = 0;
@@ -791,9 +823,9 @@ class Engine {
     const Engine* g_ = nullptr;
     int dd_ = 0;
     std::int32_t root_ = -1;
-    std::vector<index_t> cell_;
+    buffer<index_t> cell_;
     std::vector<Node> nodes_;
-    std::vector<T> lo_, hi_;
+    buffer<T> lo_, hi_;
   };
 
   enum class Index { stencil, tree };
@@ -1131,14 +1163,14 @@ class Engine {
   std::vector<Group> groups_;
   std::int64_t reach_ = 0;
 
-  std::vector<T> P_;            // points in cell order
-  std::vector<index_t> orig_;   // cell order -> input index
+  buffer<T> P_;                 // points in cell order
+  buffer<index_t> orig_;        // cell order -> input index
   std::vector<std::uint8_t> core_;
   size_t ncell_ = 0;
-  std::vector<index_t> start_;  // cell -> first point, ncell_ + 1 entries
-  std::vector<std::int64_t> cc_;  // cell -> integer coordinates
-  std::vector<T> lo_, hi_;      // cell -> box of its points (core points once grouped)
-  std::vector<index_t> ncore_;
+  buffer<index_t> start_;       // cell -> first point, ncell_ + 1 entries
+  buffer<std::int64_t> cc_;     // cell -> integer coordinates
+  buffer<T> lo_, hi_;           // cell -> box of its points (core points once grouped)
+  buffer<index_t> ncore_;
 
   Index mode_ = Index::stencil;
   Stencil all_stencil_, core_stencil_;
@@ -1146,7 +1178,8 @@ class Engine {
   bool core_only_ = false;
 
   std::unique_ptr<UnionFind> uf_;
-  std::vector<std::int32_t> label_of_root_, cell_label_;
+  std::vector<std::int32_t> label_of_root_;
+  buffer<std::int32_t> cell_label_;
 };
 
 // --------------------------------------------------------------------------- entry point

@@ -60,33 +60,34 @@ AMD Threadripper PRO 3995WX (64 cores, 128 threads; the mean of 2 rounds):
 
 | Data | Points | ndbscan, M1 | dbscan, M1 | ndbscan, TR | dbscan, TR |
 |---|---|---|---|---|---|
-| Dense piles, 2D | 300,000 | 4.5 | 8.9 | 14.3 | 19.8 |
-| Dense piles, 3D | 1,500,000 | 17.0 | 48.3 | 60.1 | 115.1 |
-| Dense piles, 4D | 1,500,000 | 65.2 | 113.0 | 99.2 | 158.7 |
-| Dense piles, 5D | 1,000,000 | 184.1 | 224.1 | 172.1 | 189.8 |
-| Clusters with noise, 2D | 1,000,000 | 12.6 | 38.4 | 47.7 | 58.8 |
-| Clusters with noise, 3D | 1,000,000 | 73.2 | 162.4 | 109.9 | 170.7 |
-| Clusters with noise, 4D | 1,000,000 | 242.9 | 276.4 | 264.7 | 261.9 |
-| Clusters with noise, 5D | 500,000 | 107.9 | 94.7 | 138.1 | 112.3 |
-| Clusters with noise, 6D | 500,000 | 106.3 | 120.7 | 164.9 | 139.9 |
-| Clusters with noise, 8D | 300,000 | 69.5 | 69.2 | 114.1 | 98.9 |
-| Uniform, 2D | 1,000,000 | 27.7 | 89.4 | 63.8 | 124.5 |
-| Uniform, 3D | 1,000,000 | 89.2 | 221.7 | 136.4 | 224.9 |
-| Uniform, 4D | 500,000 | 159.3 | 220.7 | 191.2 | 162.6 |
-| Uniform, 5D | 500,000 | 326.7 | 292.8 | 290.4 | 211.3 |
-| Uniform, 6D | 300,000 | 411.2 | 772.0 | 277.0 | 377.9 |
+| Dense piles, 2D | 300,000 | 4.5 | 8.9 | 10.7 | 21.1 |
+| Dense piles, 3D | 1,500,000 | 17.0 | 48.3 | 43.8 | 115.9 |
+| Dense piles, 4D | 1,500,000 | 65.2 | 113.0 | 69.7 | 156.1 |
+| Dense piles, 5D | 1,000,000 | 184.1 | 224.1 | 125.8 | 188.4 |
+| Clusters with noise, 2D | 1,000,000 | 12.6 | 38.4 | 31.2 | 60.8 |
+| Clusters with noise, 3D | 1,000,000 | 73.2 | 162.4 | 75.0 | 178.5 |
+| Clusters with noise, 4D | 1,000,000 | 242.9 | 276.4 | 159.9 | 257.8 |
+| Clusters with noise, 5D | 500,000 | 107.9 | 94.7 | 82.3 | 114.6 |
+| Clusters with noise, 6D | 500,000 | 106.3 | 120.7 | 92.5 | 142.3 |
+| Clusters with noise, 8D | 300,000 | 69.5 | 69.2 | 60.3 | 93.5 |
+| Uniform, 2D | 1,000,000 | 27.7 | 89.4 | 42.0 | 124.3 |
+| Uniform, 3D | 1,000,000 | 89.2 | 221.7 | 83.6 | 229.8 |
+| Uniform, 4D | 500,000 | 159.3 | 220.7 | 130.4 | 166.3 |
+| Uniform, 5D | 500,000 | 326.7 | 292.8 | 212.6 | 208.4 |
+| Uniform, 6D | 300,000 | 411.2 | 772.0 | 229.0 | 390.0 |
 
 "Dense piles" are shaped like the converged pixel positions that
 [Omnipose](https://github.com/kevinjohncutler/omnipose) clusters: thousands of points
 within a pixel of each other.
 
-ndbscan is faster in 2 and 3 dimensions on both machines, and on the dense piles
-in every dimension. From 4 dimensions up `dbscan` 1.0.0 is faster on some sets,
-most of them on the Threadripper. Its neighbor search skips cells that can hold
-neighbors (in 5D it searches 1,093 of the 3,903 it needs), which saves time and
-gives wrong results whenever a skipped cell holds a neighbor: from 3 dimensions up
-its results differ from scikit-learn on most of these sets, for example 2,417 wrong
-core points and 822 clusters instead of 814 on the 4D clusters above.
+ndbscan is faster on every set but three: on the M1 Ultra `dbscan` 1.0.0 is about
+10% faster on the 5D clusters and uniform 5D sets and even on the 8D clusters, and
+on the Threadripper the two are even on uniform 5D. `dbscan`'s neighbor search skips
+cells that can hold neighbors (in 5D it searches 1,093 of the 3,903 it needs), which
+saves time and gives wrong results whenever a skipped cell holds a neighbor: from 3
+dimensions up its results differ from scikit-learn on most of these sets, for
+example 2,417 wrong core points and 822 clusters instead of 814 on the 4D clusters
+above.
 
 ## Building from source
 
