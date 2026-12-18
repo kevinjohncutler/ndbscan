@@ -8,12 +8,23 @@ import pytest
 
 import ndbscan
 
-INDEXES = ["stencil", "tree"]
+# Neighbor index, and with the tree how core cells are joined (NDBSCAN_CONNECT). The
+# default index is a fixed rule by dimension; tests run every method.
+INDEXES = ["stencil", "tree-search", "tree-walk"]
+
+
+def use_index(monkeypatch, name):
+    index, _, connect = name.partition("-")
+    monkeypatch.setenv("NDBSCAN_INDEX", index)
+    if connect:
+        monkeypatch.setenv("NDBSCAN_CONNECT", connect)
+    else:
+        monkeypatch.delenv("NDBSCAN_CONNECT", raising=False)
 
 
 @pytest.fixture(params=INDEXES)
 def index(request, monkeypatch):
-    monkeypatch.setenv("NDBSCAN_INDEX", request.param)
+    use_index(monkeypatch, request.param)
     return request.param
 
 

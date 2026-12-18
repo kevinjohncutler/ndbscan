@@ -17,10 +17,11 @@
 // cell offsets that can hold neighbors, by rows of cells with one hash lookup per
 // row, nearest first. From 5 dimensions (and for sparse 4-D data), where a stencil
 // grows too large, a tree over the boxes of the cells' points that prunes on real
-// distances. Results do not depend on the index or on the thread count: clusters
-// are numbered in order of their lowest-index core point, as scikit-learn numbers
-// them, and a border point within eps of several clusters takes the nearest core
-// point (ties to the lower label).
+// distances. With the tree, step 3 walks the tree against itself, visiting each
+// pair of nearby cells once. Results do not depend on the index or on the thread
+// count: clusters are numbered in order of their lowest-index core point, as
+// scikit-learn numbers them, and a border point within eps of several clusters
+// takes the nearest core point (ties to the lower label).
 
 #pragma once
 
@@ -661,11 +662,88 @@ class Engine {
       }
     }
 
+    // Calls f(a, b) once for each unordered pair of distinct cells whose boxes come
+    // within sqrt(reach2), from several threads at once. A dual-tree walk: each pair
+    // of nearby subtrees is visited once, instead of one root-to-leaf search per cell.
+    template <class F>
+    void self_join(double reach2, F&& f) const {
+      if (root_ < 0) return;
+      using Pair = std::pair<std::int32_t, std::int32_t>;
+      // Expand the top of the walk breadth-first until there is enough to share out.
+      std::vector<Pair> tasks{{root_, root_}}, next;
+      const size_t want = g_->w_.threads() * 64;
+      while (tasks.size() < want) {
+        next.clear();
+        bool grew = false;
+        for (const Pair& p : tasks) grew |= expand(p, reach2, next);
+        tasks.swap(next);
+        if (!grew) break;
+      }
+      g_->w_.for_each(tasks.size(), 1, [&](size_t t) {
+        std::vector<Pair> stack{tasks[t]}, kids;
+        while (!stack.empty()) {
+          const Pair p = stack.back();
+          stack.pop_back();
+          const Node &a = nodes_[p.first], &b = nodes_[p.second];
+          if (a.left < 0 && b.left < 0) {
+            leaf_pairs(p, reach2, f);
+            continue;
+          }
+          kids.clear();
+          expand(p, reach2, kids);
+          stack.insert(stack.end(), kids.begin(), kids.end());
+        }
+      });
+    }
+
    private:
     struct Node {
       index_t begin, end;
       std::int32_t left, right;  // -1 for leaves
     };
+
+    // Child pairs of a node pair that come within reach (the pair itself when both
+    // are leaves). Returns whether it split anything.
+    bool expand(const std::pair<std::int32_t, std::int32_t>& p, double reach2,
+                std::vector<std::pair<std::int32_t, std::int32_t>>& out) const {
+      const auto [x, y] = p;
+      const Node &a = nodes_[x], &b = nodes_[y];
+      if (a.left < 0 && b.left < 0) {
+        out.push_back(p);
+        return false;
+      }
+      auto within = [&](std::int32_t u, std::int32_t v) {
+        return g_->box_dist2(lo(u), hi(u), lo(v), hi(v)) <= reach2;
+      };
+      if (x == y) {
+        out.push_back({a.left, a.left});
+        out.push_back({a.right, a.right});
+        if (within(a.left, a.right)) out.push_back({a.left, a.right});
+        return true;
+      }
+      // Split the node with more cells (a leaf cannot split).
+      const bool split_a = b.left < 0 || (a.left >= 0 && a.end - a.begin >= b.end - b.begin);
+      if (split_a) {
+        if (within(a.left, y)) out.push_back({a.left, y});
+        if (within(a.right, y)) out.push_back({a.right, y});
+      } else {
+        if (within(x, b.left)) out.push_back({x, b.left});
+        if (within(x, b.right)) out.push_back({x, b.right});
+      }
+      return true;
+    }
+
+    template <class F>
+    void leaf_pairs(const std::pair<std::int32_t, std::int32_t>& p, double reach2, F& f) const {
+      const Node &a = nodes_[p.first], &b = nodes_[p.second];
+      for (index_t i = a.begin; i < a.end; ++i) {
+        const index_t ci = cell_[i];
+        for (index_t k = p.first == p.second ? i + 1 : b.begin; k < b.end; ++k) {
+          const index_t ck = cell_[k];
+          if (g_->box_dist2(g_->lo(ci), g_->hi(ci), g_->lo(ck), g_->hi(ck)) <= reach2) f(ci, ck);
+        }
+      }
+    }
     static constexpr index_t kLeaf = 8;
 
     const T* lo(std::int32_t v) const { return &lo_[size_t(v) * dd_]; }
@@ -702,7 +780,8 @@ class Engine {
     }
 
     void join(std::int32_t v, std::int32_t a, std::int32_t b) {
-      nodes_[v] = {0, 0, a, b};
+      // Chunk roots are joined in order, so a node's cells stay one range of cell_.
+      nodes_[v] = {nodes_[a].begin, nodes_[b].end, a, b};
       for (int k = 0; k < dd_; ++k) {
         lo_[size_t(v) * dd_ + k] = std::min(lo(a)[k], lo(b)[k]);
         hi_[size_t(v) * dd_ + k] = std::max(hi(a)[k], hi(b)[k]);
@@ -868,8 +947,23 @@ class Engine {
   }
 
   // ---- 5. join cells whose core points are within eps
+  // With the tree, connect by one walk of the tree against itself rather than a search
+  // per cell. NDBSCAN_CONNECT=walk|search overrides, for benchmarks and tests.
+  static bool walk_connect() {
+    const char* e = std::getenv("NDBSCAN_CONNECT");
+    return !(e && std::string(e) == "search");
+  }
+
   void connect() {
     uf_ = std::make_unique<UnionFind>(ncell_);
+    if (mode_ == Index::tree && walk_connect()) {
+      // One walk of the core-cell tree against itself finds every nearby pair once.
+      static thread_local std::vector<index_t> a, b;
+      core_tree_.self_join(eps_out2_, [&](index_t i, index_t j) {
+        if (uf_->find(i) != uf_->find(j) && linked(i, j, a, b)) uf_->unite(i, j);
+      });
+      return;
+    }
     w_.for_chunks(ncell_, 16, [&](size_t, size_t cb, size_t ce) {
       std::vector<index_t> a, b;
       for (size_t ci = cb; ci < ce; ++ci) {

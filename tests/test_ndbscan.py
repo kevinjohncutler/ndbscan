@@ -3,13 +3,24 @@ import pytest
 
 import ndbscan
 
-INDEXES = ["stencil", "tree"]
+# Neighbor index, and with the tree how core cells are joined (NDBSCAN_CONNECT). The
+# default index is a fixed rule by dimension; tests run every method.
+INDEXES = ["stencil", "tree-search", "tree-walk"]
+
+
+def use_index(monkeypatch, name):
+    index, _, connect = name.partition("-")
+    monkeypatch.setenv("NDBSCAN_INDEX", index)
+    if connect:
+        monkeypatch.setenv("NDBSCAN_CONNECT", connect)
+    else:
+        monkeypatch.delenv("NDBSCAN_CONNECT", raising=False)
 
 
 @pytest.fixture(params=INDEXES)
 def index(request, monkeypatch):
-    """Run the test with each neighbor index (the default is a fixed rule by dimension)."""
-    monkeypatch.setenv("NDBSCAN_INDEX", request.param)
+    """Run the test with each neighbor search method (the default is a fixed rule by dimension)."""
+    use_index(monkeypatch, request.param)
     return request.param
 
 
@@ -164,7 +175,7 @@ def test_indexes_agree_at_scale(monkeypatch):
         eps = 0.25 * np.sqrt(d)
         outs = []
         for index in INDEXES:
-            monkeypatch.setenv("NDBSCAN_INDEX", index)
+            use_index(monkeypatch, index)
             outs.append(ndbscan.DBSCAN(X, eps, 10))
         for out in outs[1:]:
             np.testing.assert_array_equal(out[1], outs[0][1])

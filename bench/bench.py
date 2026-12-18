@@ -30,6 +30,7 @@ CASES = {
     "omni2d": ("omni", 2, 300_000, math.sqrt(2), 5),
     "omni3d": ("omni", 3, 1_500_000, math.sqrt(2), 5),
     "omni4d": ("omni", 4, 1_500_000, math.sqrt(2), 5),
+    "omni5d": ("omni", 5, 1_000_000, math.sqrt(2), 5),
     "blobs2d": ("blobs", 2, 1_000_000, None, 10),
     "blobs3d": ("blobs", 3, 1_000_000, None, 10),
     "blobs4d": ("blobs", 4, 1_000_000, None, 10),
@@ -39,6 +40,7 @@ CASES = {
     "uniform2d": ("uniform", 2, 1_000_000, None, 10),
     "uniform3d": ("uniform", 3, 1_000_000, None, 10),
     "uniform4d": ("uniform", 4, 500_000, None, 10),
+    "uniform5d": ("uniform", 5, 500_000, None, 10),
     "uniform6d": ("uniform", 6, 300_000, None, 10),
 }
 
